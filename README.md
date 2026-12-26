@@ -60,6 +60,10 @@ map.insert(2, "two");
 assert_eq!(map.get(&1), Some(&"one"));
 ```
 
+The scalar benchmark measures the single-thread map compiled for the
+freestanding x86-64 target from a Linux process. See the
+[build and run instructions](bbtree/kernel-bench/README.md).
+
 ### Agent's guide
 
 1. Implement `InlinkeKey` trait for best performance, check how String and Vec<u8> implement it. 

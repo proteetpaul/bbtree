@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+set -euo pipefail
+bench_dir=$(cd "$(dirname "$0")" && pwd)
+manifest="$bench_dir/Cargo.toml"
+target=x86_64-unknown-none
+out="$bench_dir/target"
+mkdir -p "$out"
+# Disable the x86 features that guard bbtree's SIMD intrinsics.
+scalar_features='-sse,-sse2,-avx,-avx2,-avx512f,-avx512bw'
+# Disable both LLVM vectorizers for the target crates.
+# --target keeps procedural macros on the host ABI.
+env -u CARGO_ENCODED_RUSTFLAGS \
+    RUSTFLAGS="-Ctarget-cpu=x86-64 -Ctarget-feature=$scalar_features -Cno-vectorize-loops -Cno-vectorize-slp" \
+    cargo build --release --locked --target "$target" \
+    --manifest-path "$manifest" --target-dir "$out" --message-format=json-render-diagnostics > "$out/artifacts.json"
+readarray -t archives < <(python3 - "$out/artifacts.json" <<'PY'
+import json, sys
+found = {}
+for line in open(sys.argv[1]):
+    event = json.loads(line)
+    if event.get('reason') == 'compiler-artifact':
+        name = event['target']['name']
+        if name in ('bbtree_scalar_kernel', 'bbtree'):
+            for path in event['filenames']:
+                if path.endswith('.rlib'):
+                    found[name] = path
+for name in ('bbtree_scalar_kernel', 'bbtree'):
+    if name not in found:
+        raise SystemExit(f'missing {name} archive')
+    print(found[name])
+PY
+)
+if [[ ${#archives[@]} -ne 2 ]]; then echo 'could not locate target archives' >&2; exit 1; fi
+kernel_libdir=$(rustc --print target-libdir --target "$target")
+core=("$kernel_libdir"/libcore-*.rlib)
+builtins=("$kernel_libdir"/libcompiler_builtins-*.rlib)
+if [[ ${#core[@]} -ne 1 || ${#builtins[@]} -ne 1 || ! -f ${core[0]} || ! -f ${builtins[0]} ]]; then
+    echo "install the $target Rust target for this toolchain" >&2; exit 1
+fi
+# Test the actual generated map objects, not just the source's feature cfgs.
+# Host libc and the host allocator are outside this check.
+for archive in "${archives[@]}"; do
+    objdump -d "$archive" > "$out/disassembly.txt"
+    if ! grep -Eq '^ *[[:xdigit:]]+:' "$out/disassembly.txt"; then
+        echo "no machine code found in $archive" >&2; exit 1
+    fi
+    if grep -Ei '\b([xyz]mm[0-9]+|mm[0-7]|k[0-7])\b|\b(vzeroupper|vzeroall|emms|femms)\b' "$out/disassembly.txt" > /dev/null; then
+        echo "vector registers or SIMD state instruction in $archive" >&2; exit 1
+    fi
+done
+# A fallible map still references the target's alloc error handler in an
+# infallible error path. Resolve only that symbol to the host abort
+# function; do not link a second copy of Rust's alloc runtime into the host.
+mapfile -t alloc_symbols < <(nm -u "${archives[@]}" 2>/dev/null | awk '/18handle_alloc_error$/ {print $2}' | sort -u)
+if [[ ${#alloc_symbols[@]} -ne 1 ]]; then echo 'unexpected target alloc error handler symbols' >&2; exit 1; fi
+rustc --edition 2024 -O "$bench_dir/host.rs" -o "$out/bbtree-scalar-kernel" \
+    -C "link-arg=-Wl,--defsym,${alloc_symbols[0]}=scalar_host_alloc_error" \
+    -C link-arg=-Wl,--start-group \
+    -C "link-arg=${archives[0]}" -C "link-arg=${archives[1]}" \
+    -C "link-arg=${core[0]}" -C "link-arg=${builtins[0]}" \
+    -C link-arg=-Wl,--end-group
+printf 'Built %s\n' "$out/bbtree-scalar-kernel"
